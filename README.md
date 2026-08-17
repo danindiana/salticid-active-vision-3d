@@ -62,7 +62,9 @@ projection. `projects_to`, `modulates`, and `implements` are deliberately kept
 distinct edge kinds — they represent anatomy, functional influence, and
 computational analogy respectively, and collapsing them would erase the
 evidence boundary the whole project exists to preserve. See
-[`docs/SCHEMA.md`](docs/SCHEMA.md) for the full node/edge schema.
+[`docs/SCHEMA.md`](docs/SCHEMA.md) for the full node/edge schema, or
+[`docs/ASCII_GRAPH.md`](docs/ASCII_GRAPH.md) for a plain-text rendering of the
+same graph — handy for reading the structure without a browser.
 
 **Controls:** drag to orbit, scroll to zoom, hover to identify a node, click
 to inspect its scope and primary references. The left panel filters by
