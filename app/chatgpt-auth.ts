@@ -55,7 +55,9 @@ export function chatGPTSignOutPath(returnTo = "/"): string {
 }
 
 function safeRelativeReturnPath(value: string): string {
-  if (!value.startsWith("/") || value.startsWith("//")) return "/";
+  if (!value || /[\r\n\0]/.test(value) || !value.startsWith("/") || value.startsWith("//")) {
+    return "/";
+  }
 
   let url: URL;
   try {
@@ -72,8 +74,11 @@ function safeRelativeReturnPath(value: string): string {
 function isReservedAuthPath(pathname: string): boolean {
   return (
     pathname === SIGN_IN_PATH ||
+    pathname.startsWith(`${SIGN_IN_PATH}/`) ||
     pathname === SIGN_OUT_PATH ||
-    pathname === CALLBACK_PATH
+    pathname.startsWith(`${SIGN_OUT_PATH}/`) ||
+    pathname === CALLBACK_PATH ||
+    pathname.startsWith(`${CALLBACK_PATH}/`)
   );
 }
 

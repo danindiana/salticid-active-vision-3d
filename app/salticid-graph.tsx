@@ -1,69 +1,743 @@
 "use client";
-import {useCallback,useEffect,useMemo,useRef,useState} from "react";
-import {citations,edges,graphExport,nodes,type Evidence,type GraphNode,type Plane} from "./graph-data";
 
-type Camera={yaw:number;pitch:number;distance:number;target:[number,number,number]};
-type Projected={node:GraphNode;x:number;y:number;visible:boolean};
-type RenderSettings={nodeScale:number;spacing:number;edgeOpacity:number;crisp:number};
-const DEFAULT_RENDER:RenderSettings={nodeScale:1,spacing:1,edgeOpacity:.72,crisp:.46};
-const hex=(s:string)=>[parseInt(s.slice(1,3),16)/255,parseInt(s.slice(3,5),16)/255,parseInt(s.slice(5,7),16)/255];
-const norm=(v:number[])=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l)};
-const cross=(a:number[],b:number[])=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-const dot=(a:number[],b:number[])=>a.reduce((s,x,i)=>s+x*b[i],0);
-// Only x/y are scaled: z encodes the anatomy(0)/behavior(2.6)/model(5.2) planes and must stay fixed.
-const layoutPos=(p:[number,number,number],spacing:number):[number,number,number]=>[p[0]*spacing,p[1]*spacing,p[2]];
-function cameraBasis(c:Camera,aspect:number){
- const eye=[c.target[0]+c.distance*Math.cos(c.pitch)*Math.sin(c.yaw),c.target[1]+c.distance*Math.sin(c.pitch),c.target[2]+c.distance*Math.cos(c.pitch)*Math.cos(c.yaw)];
- const f=norm(c.target.map((x,i)=>x-eye[i])), r=norm(cross(f,[0,1,0])), u=cross(r,f), t=Math.tan(Math.PI/7);
- return {eye,f,r,u,t,aspect};
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  citations,
+  edges,
+  graphExport,
+  nodes,
+  type Evidence,
+  type GraphNode,
+  type Plane,
+} from "./graph-data";
+import {
+  buildViewProjectionMatrix,
+  hexToRgb,
+  layoutPos,
+  projectPoint,
+  type Camera,
+} from "./graph-math";
+
+type Projected = { node: GraphNode; x: number; y: number; visible: boolean };
+type RenderSettings = {
+  nodeScale: number;
+  spacing: number;
+  edgeOpacity: number;
+  crisp: number;
+};
+
+const DEFAULT_CAMERA: Camera = {
+  yaw: -0.55,
+  pitch: 0.32,
+  distance: 18,
+  target: [0, 0, 2.4],
+};
+
+const DEFAULT_RENDER: RenderSettings = {
+  nodeScale: 1,
+  spacing: 1,
+  edgeOpacity: 0.72,
+  crisp: 0.46,
+};
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  src: string,
+): WebGLShader {
+  const s = gl.createShader(type);
+  if (!s) {
+    throw new Error("Failed to allocate WebGL shader");
+  }
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(s) || "shader compile error";
+    gl.deleteShader(s);
+    throw new Error(info);
+  }
+  return s;
 }
-function project(p:number[],c:Camera,w:number,h:number){const b=cameraBasis(c,w/h),v=p.map((x,i)=>x-b.eye[i]),z=dot(v,b.f);if(z<=.1)return{x:0,y:0,visible:false};return{x:w/2+(dot(v,b.r)/(z*b.t*b.aspect))*w/2,y:h/2-(dot(v,b.u)/(z*b.t))*h/2,visible:true};}
-function shader(gl:WebGL2RenderingContext,type:number,src:string){const s=gl.createShader(type)!;gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s)||"shader");return s;}
-function program(gl:WebGL2RenderingContext,vs:string,fs:string){const p=gl.createProgram()!;gl.attachShader(p,shader(gl,gl.VERTEX_SHADER,vs));gl.attachShader(p,shader(gl,gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p)||"link");return p;}
 
-export default function SalticidGraph(){
- const canvas=useRef<HTMLCanvasElement>(null),camera=useRef<Camera>({yaw:-.55,pitch:.32,distance:18,target:[0,0,2.4]}),drag=useRef<{x:number;y:number;active:boolean}>({x:0,y:0,active:false});
- const [planes,setPlanes]=useState<Record<Plane,boolean>>({anatomy:true,behavior:true,model:true});
- const [evidence,setEvidence]=useState<Record<Evidence,boolean>>({observed:true,inferred:true,synthesis:true});
- const [selected,setSelected]=useState<GraphNode|null>(nodes.find(n=>n.id==="attention")||null),[hover,setHover]=useState<GraphNode|null>(null),[mouse,setMouse]=useState({x:0,y:0}),[animate,setAnimate]=useState(true),[error,setError]=useState("");
- const [nodeScale,setNodeScale]=useState(DEFAULT_RENDER.nodeScale);
- const [spacing,setSpacing]=useState(DEFAULT_RENDER.spacing);
- const [edgeOpacity,setEdgeOpacity]=useState(DEFAULT_RENDER.edgeOpacity);
- const [crisp,setCrisp]=useState(DEFAULT_RENDER.crisp);
- const settings=useRef<RenderSettings>(DEFAULT_RENDER);
- useEffect(()=>{settings.current={nodeScale,spacing,edgeOpacity,crisp}},[nodeScale,spacing,edgeOpacity,crisp]);
- const resetRender=()=>{setNodeScale(DEFAULT_RENDER.nodeScale);setSpacing(DEFAULT_RENDER.spacing);setEdgeOpacity(DEFAULT_RENDER.edgeOpacity);setCrisp(DEFAULT_RENDER.crisp)};
- const activeNodes=useMemo(()=>nodes.filter(n=>planes[n.plane]&&evidence[n.evidence]),[planes,evidence]);
- const activeIds=useMemo(()=>new Set(activeNodes.map(n=>n.id)),[activeNodes]);
- const activeEdges=useMemo(()=>edges.filter(e=>activeIds.has(e.source)&&activeIds.has(e.target)&&evidence[e.evidence]),[activeIds,evidence]);
- const projected=useRef<Projected[]>([]);
+function linkProgram(
+  gl: WebGL2RenderingContext,
+  vsSrc: string,
+  fsSrc: string,
+): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  let fs: WebGLShader;
+  try {
+    fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  } catch (err) {
+    gl.deleteShader(vs);
+    throw err;
+  }
 
- useEffect(()=>{const c=canvas.current;if(!c)return;const gl=c.getContext("webgl2",{antialias:true,alpha:false,preserveDrawingBuffer:true});if(!gl){const ctx=c.getContext("2d");if(!ctx){queueMicrotask(()=>setError("Canvas rendering is unavailable."));return}let fallbackRaf=0;const fallback=()=>{const dpr=Math.min(devicePixelRatio,2),w=Math.max(1,Math.floor(c.clientWidth*dpr)),h=Math.max(1,Math.floor(c.clientHeight*dpr));if(c.width!==w||c.height!==h){c.width=w;c.height=h}ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle="#070a0f";ctx.fillRect(0,0,c.clientWidth,c.clientHeight);const {spacing:sp,nodeScale:ns,edgeOpacity:eo}=settings.current;const byId=new Map(activeNodes.map(n=>[n.id,n]));for(const e of activeEdges){const a=byId.get(e.source)!,b=byId.get(e.target)!,pa=project(layoutPos(a.position,sp),camera.current,c.clientWidth,c.clientHeight),pb=project(layoutPos(b.position,sp),camera.current,c.clientWidth,c.clientHeight);if(!pa.visible||!pb.visible)continue;ctx.beginPath();ctx.moveTo(pa.x,pa.y);ctx.lineTo(pb.x,pb.y);ctx.strokeStyle=e.recurrent?"#ff6b78":e.evidence==="observed"?"#49bfcf":e.evidence==="inferred"?"#d6a350":"#9f76d7";ctx.globalAlpha=eo;ctx.lineWidth=1;ctx.stroke()}ctx.globalAlpha=1;for(const n of activeNodes){const p=project(layoutPos(n.position,sp),camera.current,c.clientWidth,c.clientHeight);if(!p.visible)continue;ctx.beginPath();ctx.arc(p.x,p.y,Math.max(3,n.size*ns*.36),0,Math.PI*2);ctx.fillStyle=n.color;ctx.shadowColor=n.color;ctx.shadowBlur=10;ctx.fill();ctx.shadowBlur=0}projected.current=activeNodes.map(n=>({node:n,...project(layoutPos(n.position,sp),camera.current,c.clientWidth,c.clientHeight)}));fallbackRaf=requestAnimationFrame(fallback)};fallback();return()=>cancelAnimationFrame(fallbackRaf)}
-  const vs=`#version 300 es\nin vec3 p;in vec3 c;in float s;uniform mat4 m;out vec3 col;out float av;void main(){gl_Position=m*vec4(p,1.);gl_PointSize=s*(180.0/max(3.0,gl_Position.w));col=c;av=s;}`;
-  const fs=`#version 300 es\nprecision highp float;in vec3 col;in float av;uniform float point;uniform float crispness;out vec4 outc;void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)discard;float inner=mix(0.1,0.49,crispness);a=smoothstep(.5,inner,d);}else{a=av;}outc=vec4(col,a);}`;
-  let prog:WebGLProgram;try{prog=program(gl,vs,fs)}catch(e){queueMicrotask(()=>setError(String(e)));return}const vao=gl.createVertexArray()!,buf=gl.createBuffer()!;gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buf);const stride=7*4;for(const [name,size,offset] of [["p",3,0],["c",3,12],["s",1,24]] as const){const loc=gl.getAttribLocation(prog,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,stride,offset)}
-  const mat=(cam:Camera,aspect:number)=>{const b=cameraBasis(cam,aspect),near=.1,far=100,f=1/Math.tan(Math.PI/7),P=[f/aspect,0,0,0,0,f,0,0,0,0,(far+near)/(near-far),-1,0,0,2*far*near/(near-far),0],V=[b.r[0],b.u[0],-b.f[0],0,b.r[1],b.u[1],-b.f[1],0,b.r[2],b.u[2],-b.f[2],0,-dot(b.r,b.eye),-dot(b.u,b.eye),dot(b.f,b.eye),1],o=new Float32Array(16);for(let r=0;r<4;r++)for(let q=0;q<4;q++)o[q*4+r]=P[r]*V[q*4]+P[4+r]*V[q*4+1]+P[8+r]*V[q*4+2]+P[12+r]*V[q*4+3];return o};
-  let raf=0;const render=()=>{const dpr=Math.min(devicePixelRatio,2),w=Math.max(1,Math.floor(c.clientWidth*dpr)),h=Math.max(1,Math.floor(c.clientHeight*dpr));if(c.width!==w||c.height!==h){c.width=w;c.height=h}gl.viewport(0,0,w,h);gl.clearColor(.027,.039,.059,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.useProgram(prog);gl.uniformMatrix4fv(gl.getUniformLocation(prog,"m"),false,mat(camera.current,w/h));gl.uniform1f(gl.getUniformLocation(prog,"crispness"),settings.current.crisp);gl.bindVertexArray(vao);
-   const {spacing:sp,nodeScale:ns,edgeOpacity:eo}=settings.current;const byId=new Map(activeNodes.map(n=>[n.id,n]));const line:number[]=[];for(const e of activeEdges){const a=byId.get(e.source)!,b=byId.get(e.target)!;let col=e.evidence==="observed"?[.28,.75,.82]:e.evidence==="inferred"?[.93,.69,.35]:[.67,.49,.9];if(e.recurrent)col=[.95,.42,.48];for(const n of [a,b])line.push(...layoutPos(n.position,sp),...col,eo)}for(const z of [0,2.6,5.2])for(let x=-5;x<=5;x+=2.5)line.push(x,-3,z,.12,.17,.23,1,x,4,z,.12,.17,.23,1);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(line),gl.DYNAMIC_DRAW);gl.uniform1f(gl.getUniformLocation(prog,"point"),0);gl.drawArrays(gl.LINES,0,line.length/7);
-   const pts:number[]=[];for(const n of activeNodes)pts.push(...layoutPos(n.position,sp),...hex(n.color),n.size*ns);if(animate){const cycle=["wide_monitor","attention","saccade","scan","classify","act"].map(id=>byId.get(id)).filter(Boolean) as GraphNode[];if(cycle.length>1){const q=(performance.now()/900)%cycle.length,i=Math.floor(q),pa=layoutPos(cycle[i].position,sp),pb=layoutPos(cycle[(i+1)%cycle.length].position,sp),t=q-i;pts.push(pa[0]*(1-t)+pb[0]*t,pa[1]*(1-t)+pb[1]*t,pa[2]*(1-t)+pb[2]*t,.3,1,.58,11*ns)}}gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pts),gl.DYNAMIC_DRAW);gl.uniform1f(gl.getUniformLocation(prog,"point"),1);gl.drawArrays(gl.POINTS,0,pts.length/7);projected.current=activeNodes.map(n=>({node:n,...project(layoutPos(n.position,sp),camera.current,c.clientWidth,c.clientHeight)}));raf=requestAnimationFrame(render)};render();return()=>{cancelAnimationFrame(raf);gl.deleteBuffer(buf);gl.deleteVertexArray(vao);gl.deleteProgram(prog)};
- },[activeNodes,activeEdges,animate]);
- const pick=useCallback((x:number,y:number)=>{let best:Projected|undefined,dist=24;for(const p of projected.current){if(!p.visible)continue;const d=Math.hypot(x-p.x,y-p.y);if(d<dist){dist=d;best=p}}return best?.node||null},[]);
- const move=(e:React.PointerEvent<HTMLCanvasElement>)=>{const r=e.currentTarget.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;setMouse({x,y});if(drag.current.active){camera.current.yaw+=(e.clientX-drag.current.x)*.008;camera.current.pitch=Math.max(-1.2,Math.min(1.2,camera.current.pitch+(e.clientY-drag.current.y)*.008));drag.current={x:e.clientX,y:e.clientY,active:true}}else setHover(pick(x,y));};
- const reset=()=>{camera.current={yaw:-.55,pitch:.32,distance:18,target:[0,0,2.4]}};
- const download=()=>{const b=new Blob([JSON.stringify(graphExport,null,2)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="salticid-active-vision.graph.json";a.click();URL.revokeObjectURL(a.href)};
- const cs=selected?.citations?.map(id=>citations.find(c=>c.id===id)).filter(Boolean)||[];
- return <main className="app"><header className="topbar"><div className="brand"><div className="mark" aria-hidden/><div><div className="eyebrow">Evidence-aware active vision model</div><h1>Salticid Visual System · 3D Causal Graph</h1></div></div><div className="badges"><span className="badge">{activeNodes.length} nodes</span><span className="badge">{activeEdges.length} typed edges</span><span className="badge">WebGL2</span></div></header>
- <div className="workspace"><aside className="panel left"><section className="section"><h2>Semantic planes</h2>{([['anatomy','#49d7e8','Observed anatomy','z = 0'],['behavior','#f0b35b','Active vision','z = 2.6'],['model','#bd8cff','Computational synthesis','z = 5.2']] as [Plane,string,string,string][]).map(([p,c,l,z])=><label className="plane" key={p}><span className="dot" style={{color:c,background:c}}/><span>{l}</span><small>{z}</small><input className="sr-only" type="checkbox" checked={planes[p]} onChange={()=>setPlanes(v=>({...v,[p]:!v[p]}))}/></label>)}</section>
- <section className="section"><h2>Evidence status</h2>{(['observed','inferred','synthesis'] as Evidence[]).map(e=><label className="control" key={e}><span>{e[0].toUpperCase()+e.slice(1)}</span><input type="checkbox" checked={evidence[e]} onChange={()=>setEvidence(v=>({...v,[e]:!v[e]}))}/></label>)}</section>
- <section className="section"><h2>Edge semantics</h2><div className="legend"><div className="legend-row" style={{color:'#49d7e8'}}><i className="line-demo"/><span>Anatomical / observed</span></div><div className="legend-row" style={{color:'#f0b35b'}}><i className="line-demo dashed"/><span>Functional inference</span></div><div className="legend-row" style={{color:'#bd8cff'}}><i className="line-demo dashed"/><span>Implementation analogy</span></div><div className="legend-row" style={{color:'#ff6b78'}}><i className="line-demo dashed"/><span>Recurrent influence</span></div></div></section>
- <section className="section"><h2>Rendering</h2>
-  <label className="control slider"><span>Node size <b>{nodeScale.toFixed(2)}×</b></span><input type="range" min={.5} max={2.5} step={.05} value={nodeScale} onChange={e=>setNodeScale(+e.target.value)}/></label>
-  <label className="control slider"><span>Node crispness <b>{crisp.toFixed(2)}</b></span><input type="range" min={0} max={1} step={.02} value={crisp} onChange={e=>setCrisp(+e.target.value)}/></label>
-  <label className="control slider"><span>Edge opacity <b>{edgeOpacity.toFixed(2)}</b></span><input type="range" min={.1} max={1} step={.02} value={edgeOpacity} onChange={e=>setEdgeOpacity(+e.target.value)}/></label>
-  <label className="control slider"><span>Layout spacing <b>{spacing.toFixed(2)}×</b></span><input type="range" min={.5} max={2.5} step={.05} value={spacing} onChange={e=>setSpacing(+e.target.value)}/></label>
-  <div className="toolbar"><button className="btn" onClick={resetRender}>Reset rendering</button></div>
- </section>
- <section><h2>View</h2><div className="toolbar"><button className="btn" onClick={reset}>Reset camera</button><button className={'btn '+(animate?'active':'')} onClick={()=>setAnimate(v=>!v)}>Activity pulse</button><button className="btn" onClick={download}>Export JSON</button></div></section></aside>
- <section className="stage"><canvas ref={canvas} aria-label="Interactive three-dimensional graph" onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);drag.current={x:e.clientX,y:e.clientY,active:true}}} onPointerUp={e=>{drag.current.active=false;const r=e.currentTarget.getBoundingClientRect(),n=pick(e.clientX-r.left,e.clientY-r.top);if(n)setSelected(n)}} onPointerMove={move} onPointerLeave={()=>{drag.current.active=false;setHover(null)}} onWheel={e=>{e.preventDefault();camera.current.distance=Math.max(7,Math.min(35,camera.current.distance*Math.exp(e.deltaY*.001)))}}/>{error&&<div className="empty">{error}</div>}<div className="hud"><div className="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK TO INSPECT</div><div className="axis"><b>X</b> sensory → integration → action<br/><b>Y</b> eye / behavioral channel<br/><b>Z</b> evidence → interpretation → model</div>{hover&&<div className="tooltip" style={{left:mouse.x,top:mouse.y}}>{hover.label}<span>{hover.kind.replaceAll('_',' ')} · {hover.evidence}</span></div>}</div></section>
- <aside className="panel right">{selected?<><div className="kind">{selected.plane} / {selected.kind.replaceAll('_',' ')}</div><h2 className="node-title">{selected.label}</h2><p className="description">{selected.description}</p><dl className="meta"><dt>Evidence</dt><dd>{selected.evidence}</dd><dt>Confidence</dt><dd>{Math.round(selected.confidence*100)}%</dd><dt>Position</dt><dd>{selected.position.join(' · ')}</dd>{selected.species&&<><dt>Scope</dt><dd>{selected.species.join(', ')}</dd></>}</dl><div className="confidence"><i style={{width:`${selected.confidence*100}%`}}/></div><div className="section"/><h2>Primary references</h2>{cs.length?cs.map(c=><a className="citation" href={c!.url} target="_blank" rel="noreferrer" key={c!.id}><b>{c!.short}</b><span>{c!.title}</span></a>):<div className="empty">This node is an explicitly marked inference or synthesis; it has no direct primary citation.</div>}</>:<div className="empty">Select a node to inspect its claim, scope, confidence, and references.</div>}</aside></div></main>;
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error("Failed to allocate WebGL program");
+  }
+
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  // Shaders can be deleted immediately after linking; WebGL keeps them alive until program deletion.
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) || "program link error";
+    gl.deleteProgram(prog);
+    throw new Error(info);
+  }
+  return prog;
+}
+
+export default function SalticidGraph() {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const camera = useRef<Camera>({ ...DEFAULT_CAMERA, target: [...DEFAULT_CAMERA.target] });
+  const drag = useRef<{ x: number; y: number; active: boolean; moved: number }>({
+    x: 0,
+    y: 0,
+    active: false,
+    moved: 0,
+  });
+
+  const [planes, setPlanes] = useState<Record<Plane, boolean>>({
+    anatomy: true,
+    behavior: true,
+    model: true,
+  });
+  const [evidence, setEvidence] = useState<Record<Evidence, boolean>>({
+    observed: true,
+    inferred: true,
+    synthesis: true,
+  });
+  const [selected, setSelected] = useState<GraphNode | null>(
+    nodes.find((n) => n.id === "attention") || null,
+  );
+  const [hover, setHover] = useState<GraphNode | null>(null);
+  const [mouse, setMouse] = useState({ x: 0, y: 0 });
+  const [animate, setAnimate] = useState(true);
+  const [error, setError] = useState("");
+  const [nodeScale, setNodeScale] = useState(DEFAULT_RENDER.nodeScale);
+  const [spacing, setSpacing] = useState(DEFAULT_RENDER.spacing);
+  const [edgeOpacity, setEdgeOpacity] = useState(DEFAULT_RENDER.edgeOpacity);
+  const [crisp, setCrisp] = useState(DEFAULT_RENDER.crisp);
+
+  const settings = useRef<RenderSettings>(DEFAULT_RENDER);
+  useEffect(() => {
+    settings.current = { nodeScale, spacing, edgeOpacity, crisp };
+  }, [nodeScale, spacing, edgeOpacity, crisp]);
+
+  const resetRender = () => {
+    setNodeScale(DEFAULT_RENDER.nodeScale);
+    setSpacing(DEFAULT_RENDER.spacing);
+    setEdgeOpacity(DEFAULT_RENDER.edgeOpacity);
+    setCrisp(DEFAULT_RENDER.crisp);
+  };
+
+  const activeNodes = useMemo(
+    () => nodes.filter((n) => planes[n.plane] && evidence[n.evidence]),
+    [planes, evidence],
+  );
+  const activeIds = useMemo(
+    () => new Set(activeNodes.map((n) => n.id)),
+    [activeNodes],
+  );
+  const activeEdges = useMemo(
+    () =>
+      edges.filter(
+        (e) =>
+          activeIds.has(e.source) &&
+          activeIds.has(e.target) &&
+          evidence[e.evidence],
+      ),
+    [activeIds, evidence],
+  );
+  const projected = useRef<Projected[]>([]);
+
+  // Non-passive wheel listener avoids passive-event preventDefault console errors.
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      camera.current.distance = Math.max(
+        7,
+        Math.min(35, camera.current.distance * Math.exp(e.deltaY * 0.001)),
+      );
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  useEffect(() => {
+    const c = canvas.current;
+    if (!c) return;
+
+    const gl = c.getContext("webgl2", {
+      antialias: true,
+      alpha: false,
+      preserveDrawingBuffer: true,
+    });
+
+    if (!gl) {
+      const ctx = c.getContext("2d");
+      if (!ctx) {
+        queueMicrotask(() => setError("Canvas rendering is unavailable."));
+        return;
+      }
+      let fallbackRaf = 0;
+      const fallback = () => {
+        const dpr = Math.min(devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.floor(c.clientWidth * dpr));
+        const h = Math.max(1, Math.floor(c.clientHeight * dpr));
+        if (c.width !== w || c.height !== h) {
+          c.width = w;
+          c.height = h;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = "#070a0f";
+        ctx.fillRect(0, 0, c.clientWidth, c.clientHeight);
+        const { spacing: sp, nodeScale: ns, edgeOpacity: eo } = settings.current;
+        const byId = new Map(activeNodes.map((n) => [n.id, n]));
+        for (const e of activeEdges) {
+          const a = byId.get(e.source);
+          const b = byId.get(e.target);
+          if (!a || !b) continue;
+          const pa = projectPoint(
+            layoutPos(a.position, sp),
+            camera.current,
+            c.clientWidth,
+            c.clientHeight,
+          );
+          const pb = projectPoint(
+            layoutPos(b.position, sp),
+            camera.current,
+            c.clientWidth,
+            c.clientHeight,
+          );
+          if (!pa.visible || !pb.visible) continue;
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.strokeStyle = e.recurrent
+            ? "#ff6b78"
+            : e.evidence === "observed"
+              ? "#49bfcf"
+              : e.evidence === "inferred"
+                ? "#d6a350"
+                : "#9f76d7";
+          ctx.globalAlpha = eo;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+        for (const n of activeNodes) {
+          const p = projectPoint(
+            layoutPos(n.position, sp),
+            camera.current,
+            c.clientWidth,
+            c.clientHeight,
+          );
+          if (!p.visible) continue;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, Math.max(3, n.size * ns * 0.36), 0, Math.PI * 2);
+          ctx.fillStyle = n.color;
+          ctx.shadowColor = n.color;
+          ctx.shadowBlur = 10;
+          ctx.fill();
+          ctx.shadowBlur = 0;
+        }
+        projected.current = activeNodes.map((n) => ({
+          node: n,
+          ...projectPoint(
+            layoutPos(n.position, sp),
+            camera.current,
+            c.clientWidth,
+            c.clientHeight,
+          ),
+        }));
+        fallbackRaf = requestAnimationFrame(fallback);
+      };
+      fallback();
+      return () => cancelAnimationFrame(fallbackRaf);
+    }
+
+    const vs = `#version 300 es
+in vec3 p;in vec3 c;in float s;uniform mat4 m;out vec3 col;out float av;
+void main(){gl_Position=m*vec4(p,1.);gl_PointSize=s*(180.0/max(3.0,gl_Position.w));col=c;av=s;}`;
+    const fs = `#version 300 es
+precision highp float;in vec3 col;in float av;uniform float point;uniform float crispness;out vec4 outc;
+void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)discard;float inner=mix(0.1,0.49,crispness);a=smoothstep(.5,inner,d);}else{a=av;}outc=vec4(col,a);}`;
+
+    let prog: WebGLProgram;
+    try {
+      prog = linkProgram(gl, vs, fs);
+    } catch (e) {
+      queueMicrotask(() => setError(String(e)));
+      return;
+    }
+
+    const vao = gl.createVertexArray();
+    const buf = gl.createBuffer();
+    if (!vao || !buf) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (buf) gl.deleteBuffer(buf);
+      gl.deleteProgram(prog);
+      queueMicrotask(() => setError("Failed to initialize WebGL2 buffers."));
+      return;
+    }
+
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const stride = 7 * 4;
+    for (const [name, size, offset] of [
+      ["p", 3, 0],
+      ["c", 3, 12],
+      ["s", 1, 24],
+    ] as const) {
+      const loc = gl.getAttribLocation(prog, name);
+      if (loc >= 0) {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+      }
+    }
+
+    const uMatrix = gl.getUniformLocation(prog, "m");
+    const uCrisp = gl.getUniformLocation(prog, "crispness");
+    const uPoint = gl.getUniformLocation(prog, "point");
+
+    let raf = 0;
+    const render = () => {
+      const dpr = Math.min(devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(c.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(c.clientHeight * dpr));
+      if (c.width !== w || c.height !== h) {
+        c.width = w;
+        c.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0.027, 0.039, 0.059, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(prog);
+      gl.uniformMatrix4fv(uMatrix, false, buildViewProjectionMatrix(camera.current, w / h));
+      gl.uniform1f(uCrisp, settings.current.crisp);
+      gl.bindVertexArray(vao);
+
+      const { spacing: sp, nodeScale: ns, edgeOpacity: eo } = settings.current;
+      const byId = new Map(activeNodes.map((n) => [n.id, n]));
+      const line: number[] = [];
+      for (const e of activeEdges) {
+        const a = byId.get(e.source);
+        const b = byId.get(e.target);
+        if (!a || !b) continue;
+        let col =
+          e.evidence === "observed"
+            ? [0.28, 0.75, 0.82]
+            : e.evidence === "inferred"
+              ? [0.93, 0.69, 0.35]
+              : [0.67, 0.49, 0.9];
+        if (e.recurrent) col = [0.95, 0.42, 0.48];
+        for (const n of [a, b]) {
+          line.push(...layoutPos(n.position, sp), ...col, eo);
+        }
+      }
+      for (const z of [0, 2.6, 5.2]) {
+        for (let x = -5; x <= 5; x += 2.5) {
+          line.push(x, -3, z, 0.12, 0.17, 0.23, 1, x, 4, z, 0.12, 0.17, 0.23, 1);
+        }
+      }
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(line), gl.DYNAMIC_DRAW);
+      gl.uniform1f(uPoint, 0);
+      gl.drawArrays(gl.LINES, 0, line.length / 7);
+
+      const pts: number[] = [];
+      for (const n of activeNodes) {
+        pts.push(...layoutPos(n.position, sp), ...hexToRgb(n.color), n.size * ns);
+      }
+      if (animate) {
+        const cycle = [
+          "wide_monitor",
+          "attention",
+          "saccade",
+          "scan",
+          "classify",
+          "act",
+        ]
+          .map((id) => byId.get(id))
+          .filter(Boolean) as GraphNode[];
+        if (cycle.length > 1) {
+          const q = (performance.now() / 900) % cycle.length;
+          const i = Math.floor(q);
+          const pa = layoutPos(cycle[i].position, sp);
+          const pb = layoutPos(cycle[(i + 1) % cycle.length].position, sp);
+          const t = q - i;
+          pts.push(
+            pa[0] * (1 - t) + pb[0] * t,
+            pa[1] * (1 - t) + pb[1] * t,
+            pa[2] * (1 - t) + pb[2] * t,
+            0.3,
+            1,
+            0.58,
+            11 * ns,
+          );
+        }
+      }
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.DYNAMIC_DRAW);
+      gl.uniform1f(uPoint, 1);
+      gl.drawArrays(gl.POINTS, 0, pts.length / 7);
+
+      projected.current = activeNodes.map((n) => ({
+        node: n,
+        ...projectPoint(
+          layoutPos(n.position, sp),
+          camera.current,
+          c.clientWidth,
+          c.clientHeight,
+        ),
+      }));
+      raf = requestAnimationFrame(render);
+    };
+
+    render();
+    return () => {
+      cancelAnimationFrame(raf);
+      gl.deleteBuffer(buf);
+      gl.deleteVertexArray(vao);
+      gl.deleteProgram(prog);
+    };
+  }, [activeNodes, activeEdges, animate]);
+
+  const pick = useCallback((x: number, y: number) => {
+    let best: Projected | undefined;
+    let dist = 24;
+    for (const p of projected.current) {
+      if (!p.visible) continue;
+      const d = Math.hypot(x - p.x, y - p.y);
+      if (d < dist) {
+        dist = d;
+        best = p;
+      }
+    }
+    return best?.node || null;
+  }, []);
+
+  const move = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    setMouse({ x, y });
+    if (drag.current.active) {
+      const dx = e.clientX - drag.current.x;
+      const dy = e.clientY - drag.current.y;
+      camera.current.yaw += dx * 0.008;
+      camera.current.pitch = Math.max(
+        -1.2,
+        Math.min(1.2, camera.current.pitch + dy * 0.008),
+      );
+      drag.current = {
+        x: e.clientX,
+        y: e.clientY,
+        active: true,
+        moved: drag.current.moved + Math.hypot(dx, dy),
+      };
+    } else {
+      setHover(pick(x, y));
+    }
+  };
+
+  const reset = () => {
+    camera.current = { ...DEFAULT_CAMERA, target: [...DEFAULT_CAMERA.target] };
+  };
+
+  const download = () => {
+    const blob = new Blob([JSON.stringify(graphExport, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "salticid-active-vision.graph.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const cs =
+    selected?.citations
+      ?.map((id) => citations.find((c) => c.id === id))
+      .filter(Boolean) || [];
+
+  return (
+    <main className="app">
+      <header className="topbar">
+        <div className="brand">
+          <div className="mark" aria-hidden />
+          <div>
+            <div className="eyebrow">Evidence-aware active vision model</div>
+            <h1>Salticid Visual System · 3D Causal Graph</h1>
+          </div>
+        </div>
+        <div className="badges">
+          <span className="badge">{activeNodes.length} nodes</span>
+          <span className="badge">{activeEdges.length} typed edges</span>
+          <span className="badge">WebGL2</span>
+        </div>
+      </header>
+      <div className="workspace">
+        <aside className="panel left">
+          <section className="section">
+            <h2>Semantic planes</h2>
+            {(
+              [
+                ["anatomy", "#49d7e8", "Observed anatomy", "z = 0"],
+                ["behavior", "#f0b35b", "Active vision", "z = 2.6"],
+                ["model", "#bd8cff", "Computational synthesis", "z = 5.2"],
+              ] as [Plane, string, string, string][]
+            ).map(([p, c, l, z]) => (
+              <label
+                className={planes[p] ? "plane" : "plane muted"}
+                key={p}
+              >
+                <span className="dot" style={{ color: c, background: c }} />
+                <span>{l}</span>
+                <small>{z}</small>
+                <input
+                  className="sr-only"
+                  type="checkbox"
+                  checked={planes[p]}
+                  onChange={() => setPlanes((v) => ({ ...v, [p]: !v[p] }))}
+                />
+              </label>
+            ))}
+          </section>
+          <section className="section">
+            <h2>Evidence status</h2>
+            {(["observed", "inferred", "synthesis"] as Evidence[]).map((e) => (
+              <label className="control" key={e}>
+                <span>{e[0].toUpperCase() + e.slice(1)}</span>
+                <input
+                  type="checkbox"
+                  checked={evidence[e]}
+                  onChange={() => setEvidence((v) => ({ ...v, [e]: !v[e] }))}
+                />
+              </label>
+            ))}
+          </section>
+          <section className="section">
+            <h2>Edge semantics</h2>
+            <div className="legend">
+              <div className="legend-row" style={{ color: "#49d7e8" }}>
+                <i className="line-demo" />
+                <span>Anatomical / observed</span>
+              </div>
+              <div className="legend-row" style={{ color: "#f0b35b" }}>
+                <i className="line-demo dashed" />
+                <span>Functional inference</span>
+              </div>
+              <div className="legend-row" style={{ color: "#bd8cff" }}>
+                <i className="line-demo dashed" />
+                <span>Implementation analogy</span>
+              </div>
+              <div className="legend-row" style={{ color: "#ff6b78" }}>
+                <i className="line-demo dashed" />
+                <span>Recurrent influence</span>
+              </div>
+            </div>
+          </section>
+          <section className="section">
+            <h2>Rendering</h2>
+            <label className="control slider">
+              <span>
+                Node size <b>{nodeScale.toFixed(2)}×</b>
+              </span>
+              <input
+                type="range"
+                min={0.5}
+                max={2.5}
+                step={0.05}
+                value={nodeScale}
+                onChange={(e) => setNodeScale(+e.target.value)}
+              />
+            </label>
+            <label className="control slider">
+              <span>
+                Node crispness <b>{crisp.toFixed(2)}</b>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={crisp}
+                onChange={(e) => setCrisp(+e.target.value)}
+              />
+            </label>
+            <label className="control slider">
+              <span>
+                Edge opacity <b>{edgeOpacity.toFixed(2)}</b>
+              </span>
+              <input
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.02}
+                value={edgeOpacity}
+                onChange={(e) => setEdgeOpacity(+e.target.value)}
+              />
+            </label>
+            <label className="control slider">
+              <span>
+                Layout spacing <b>{spacing.toFixed(2)}×</b>
+              </span>
+              <input
+                type="range"
+                min={0.5}
+                max={2.5}
+                step={0.05}
+                value={spacing}
+                onChange={(e) => setSpacing(+e.target.value)}
+              />
+            </label>
+            <div className="toolbar">
+              <button className="btn" onClick={resetRender}>
+                Reset rendering
+              </button>
+            </div>
+          </section>
+          <section>
+            <h2>View</h2>
+            <div className="toolbar">
+              <button className="btn" onClick={reset}>
+                Reset camera
+              </button>
+              <button
+                className={"btn " + (animate ? "active" : "")}
+                onClick={() => setAnimate((v) => !v)}
+              >
+                Activity pulse
+              </button>
+              <button className="btn" onClick={download}>
+                Export JSON
+              </button>
+            </div>
+          </section>
+        </aside>
+        <section className="stage">
+          <canvas
+            ref={canvas}
+            aria-label="Interactive three-dimensional graph"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              drag.current = { x: e.clientX, y: e.clientY, active: true, moved: 0 };
+            }}
+            onPointerUp={(e) => {
+              const wasClick = drag.current.moved < 6;
+              drag.current.active = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              if (wasClick) {
+                const r = e.currentTarget.getBoundingClientRect();
+                const n = pick(e.clientX - r.left, e.clientY - r.top);
+                if (n) setSelected(n);
+              }
+            }}
+            onPointerCancel={(e) => {
+              drag.current.active = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onPointerMove={move}
+            onPointerLeave={() => {
+              drag.current.active = false;
+              setHover(null);
+            }}
+          />
+          {error && <div className="empty">{error}</div>}
+          <div className="hud">
+            <div className="hint">
+              DRAG TO ORBIT · WHEEL TO ZOOM · CLICK TO INSPECT
+            </div>
+            <div className="axis">
+              <b>X</b> sensory → integration → action
+              <br />
+              <b>Y</b> eye / behavioral channel
+              <br />
+              <b>Z</b> evidence → interpretation → model
+            </div>
+            {hover && (
+              <div className="tooltip" style={{ left: mouse.x, top: mouse.y }}>
+                {hover.label}
+                <span>
+                  {hover.kind.replaceAll("_", " ")} · {hover.evidence}
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+        <aside className="panel right">
+          {selected ? (
+            <>
+              <div className="kind">
+                {selected.plane} / {selected.kind.replaceAll("_", " ")}
+              </div>
+              <h2 className="node-title">{selected.label}</h2>
+              <p className="description">{selected.description}</p>
+              <dl className="meta">
+                <dt>Evidence</dt>
+                <dd>{selected.evidence}</dd>
+                <dt>Confidence</dt>
+                <dd>{Math.round(selected.confidence * 100)}%</dd>
+                <dt>Position</dt>
+                <dd>{selected.position.join(" · ")}</dd>
+                {selected.species && (
+                  <>
+                    <dt>Scope</dt>
+                    <dd>{selected.species.join(", ")}</dd>
+                  </>
+                )}
+              </dl>
+              <div className="confidence">
+                <i style={{ width: `${selected.confidence * 100}%` }} />
+              </div>
+              <div className="section" />
+              <h2>Primary references</h2>
+              {cs.length ? (
+                cs.map((c) => (
+                  <a
+                    className="citation"
+                    href={c!.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    key={c!.id}
+                  >
+                    <b>{c!.short}</b>
+                    <span>{c!.title}</span>
+                  </a>
+                ))
+              ) : (
+                <div className="empty">
+                  This node is an explicitly marked inference or synthesis; it
+                  has no direct primary citation.
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="empty">
+              Select a node to inspect its claim, scope, confidence, and
+              references.
+            </div>
+          )}
+        </aside>
+      </div>
+    </main>
+  );
 }

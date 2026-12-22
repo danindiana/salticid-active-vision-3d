@@ -35,12 +35,18 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
-    const payload = (await request.json()) as {
-      title?: string;
-      content?: string;
-    };
-    const title = payload.title?.trim() ?? "";
-    const content = payload.content?.trim() ?? "";
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return Response.json({ error: "Request body must be a JSON object" }, { status: 400 });
+    }
+    const payload = raw as { title?: unknown; content?: unknown };
+    const title = typeof payload.title === "string" ? payload.title.trim() : "";
+    const content = typeof payload.content === "string" ? payload.content.trim() : "";
 
     if (!title) {
       return Response.json({ error: "title is required" }, { status: 400 });
