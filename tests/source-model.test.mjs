@@ -4,6 +4,8 @@ import fs from "node:fs";
 import { citations, edges, graphExport, nodes } from "../app/graph-data.ts";
 import {
   buildViewProjectionMatrix,
+  findCausalPath,
+  getNodeConnections,
   hexToRgb,
   layoutPos,
   projectPoint,
@@ -86,4 +88,27 @@ test("graph-math handles hex colors, plane-preserving spacing, zero canvas size,
   for (const val of mat) {
     assert.ok(Number.isFinite(val), "matrix entry must be finite");
   }
+});
+
+test("graph-math neighborhood and shortest causal path traversal", () => {
+  const pmeConn = getNodeConnections("pme", edges);
+  assert.equal(pmeConn.incoming.length, 0);
+  assert.equal(pmeConn.outgoing.length, 1);
+  assert.equal(pmeConn.outgoing[0].target, "arcuate");
+
+  // Direct PME bypass path: pme -> arcuate -> motor (length 3, skipping lamina/medulla)
+  assert.deepEqual(findCausalPath("pme", "motor", edges), [
+    "pme",
+    "arcuate",
+    "motor",
+  ]);
+
+  // Active vision loop: ale -> wide_monitor -> attention -> saccade -> scan -> classify -> act
+  const avPath = findCausalPath("ale", "act", edges);
+  assert.ok(avPath && avPath[0] === "ale" && avPath[avPath.length - 1] === "act");
+  assert.ok(avPath.includes("attention"));
+
+  // Disconnected / reverse-only path returns null safely without infinite looping on cycles
+  assert.equal(findCausalPath("blackhole", "pme", edges), null);
+  assert.deepEqual(findCausalPath("attention", "attention", edges), ["attention"]);
 });

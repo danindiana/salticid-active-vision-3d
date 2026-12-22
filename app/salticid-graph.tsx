@@ -12,6 +12,7 @@ import {
 } from "./graph-data";
 import {
   buildViewProjectionMatrix,
+  getNodeConnections,
   hexToRgb,
   layoutPos,
   projectPoint,
@@ -122,15 +123,52 @@ export default function SalticidGraph() {
   const [mouse, setMouse] = useState({ x: 0, y: 0 });
   const [animate, setAnimate] = useState(true);
   const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
   const [nodeScale, setNodeScale] = useState(DEFAULT_RENDER.nodeScale);
   const [spacing, setSpacing] = useState(DEFAULT_RENDER.spacing);
   const [edgeOpacity, setEdgeOpacity] = useState(DEFAULT_RENDER.edgeOpacity);
   const [crisp, setCrisp] = useState(DEFAULT_RENDER.crisp);
 
+  const selectedIdRef = useRef<string | null>(selected?.id ?? null);
+  useEffect(() => {
+    selectedIdRef.current = selected?.id ?? null;
+  }, [selected]);
+
+  const planesRef = useRef(planes);
+  useEffect(() => {
+    planesRef.current = planes;
+  }, [planes]);
+
   const settings = useRef<RenderSettings>(DEFAULT_RENDER);
   useEffect(() => {
     settings.current = { nodeScale, spacing, edgeOpacity, crisp };
   }, [nodeScale, spacing, edgeOpacity, crisp]);
+
+  // Keyboard shortcuts: R reset, Space toggle pulse, Esc clear selection, 1/2/3 planes
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLElement && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) {
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "r") {
+        camera.current = { ...DEFAULT_CAMERA, target: [...DEFAULT_CAMERA.target] };
+      } else if (k === " ") {
+        e.preventDefault();
+        setAnimate((v) => !v);
+      } else if (k === "escape") {
+        setSelected(null);
+      } else if (k === "1") {
+        setPlanes((v) => ({ ...v, anatomy: !v.anatomy }));
+      } else if (k === "2") {
+        setPlanes((v) => ({ ...v, behavior: !v.behavior }));
+      } else if (k === "3") {
+        setPlanes((v) => ({ ...v, model: !v.model }));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const resetRender = () => {
     setNodeScale(DEFAULT_RENDER.nodeScale);
@@ -332,12 +370,15 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
       gl.bindVertexArray(vao);
 
       const { spacing: sp, nodeScale: ns, edgeOpacity: eo } = settings.current;
+      const selId = selectedIdRef.current;
+      const activePlanes = planesRef.current;
       const byId = new Map(activeNodes.map((n) => [n.id, n]));
       const line: number[] = [];
       for (const e of activeEdges) {
         const a = byId.get(e.source);
         const b = byId.get(e.target);
         if (!a || !b) continue;
+        const isIncident = selId !== null && (e.source === selId || e.target === selId);
         let col =
           e.evidence === "observed"
             ? [0.28, 0.75, 0.82]
@@ -345,13 +386,24 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
               ? [0.93, 0.69, 0.35]
               : [0.67, 0.49, 0.9];
         if (e.recurrent) col = [0.95, 0.42, 0.48];
+        const alpha = selId === null ? eo : isIncident ? Math.min(1, eo + 0.28) : eo * 0.24;
         for (const n of [a, b]) {
-          line.push(...layoutPos(n.position, sp), ...col, eo);
+          line.push(...layoutPos(n.position, sp), ...col, alpha);
         }
       }
-      for (const z of [0, 2.6, 5.2]) {
+      // Plane-aware, spacing-scaled 3D semantic grids (hidden when plane toggled off)
+      const planeGrids: [Plane, number, [number, number, number]][] = [
+        ["anatomy", 0, [0.09, 0.22, 0.28]],
+        ["behavior", 2.6, [0.24, 0.19, 0.10]],
+        ["model", 5.2, [0.19, 0.14, 0.27]],
+      ];
+      for (const [pl, z, gcol] of planeGrids) {
+        if (!activePlanes[pl]) continue;
         for (let x = -5; x <= 5; x += 2.5) {
-          line.push(x, -3, z, 0.12, 0.17, 0.23, 1, x, 4, z, 0.12, 0.17, 0.23, 1);
+          line.push(x * sp, -3 * sp, z, ...gcol, 0.55, x * sp, 4 * sp, z, ...gcol, 0.55);
+        }
+        for (let y = -3; y <= 4; y += 1.75) {
+          line.push(-5 * sp, y * sp, z, ...gcol, 0.45, 5 * sp, y * sp, z, ...gcol, 0.45);
         }
       }
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(line), gl.DYNAMIC_DRAW);
@@ -360,7 +412,12 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
 
       const pts: number[] = [];
       for (const n of activeNodes) {
-        pts.push(...layoutPos(n.position, sp), ...hexToRgb(n.color), n.size * ns);
+        const lp = layoutPos(n.position, sp);
+        if (selId === n.id) {
+          // Glowing halo behind the selected node
+          pts.push(...lp, 0.98, 0.96, 0.82, n.size * ns * 1.48);
+        }
+        pts.push(...lp, ...hexToRgb(n.color), n.size * ns);
       }
       if (animate) {
         const cycle = [
@@ -474,6 +531,34 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
       ?.map((id) => citations.find((c) => c.id === id))
       .filter(Boolean) || [];
 
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), []);
+  const connections = useMemo(
+    () => (selected ? getNodeConnections(selected.id, activeEdges) : { incoming: [], outgoing: [] }),
+    [selected, activeEdges],
+  );
+  const matchingNodes = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return activeNodes
+      .filter(
+        (n) =>
+          n.label.toLowerCase().includes(q) ||
+          n.id.toLowerCase().includes(q) ||
+          n.kind.toLowerCase().includes(q),
+      )
+      .slice(0, 6);
+  }, [query, activeNodes]);
+
+  const setCameraPreset = (preset: "iso" | "top" | "side") => {
+    if (preset === "iso") {
+      camera.current = { ...DEFAULT_CAMERA, target: [...DEFAULT_CAMERA.target] };
+    } else if (preset === "top") {
+      camera.current = { yaw: 0, pitch: 0.01, distance: 17, target: [0, 0, 2.6] };
+    } else {
+      camera.current = { yaw: -Math.PI / 2, pitch: 0.12, distance: 18, target: [0, 0, 2.6] };
+    }
+  };
+
   return (
     <main className="app">
       <header className="topbar">
@@ -492,6 +577,34 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
       </header>
       <div className="workspace">
         <aside className="panel left">
+          <section className="section">
+            <h2>Quick jump</h2>
+            <input
+              className="search-input"
+              type="search"
+              placeholder="Search node (e.g. PME, saccade)…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search graph nodes"
+            />
+            {matchingNodes.length > 0 && (
+              <div className="search-results">
+                {matchingNodes.map((n) => (
+                  <button
+                    className="conn-chip"
+                    key={n.id}
+                    onClick={() => {
+                      setSelected(n);
+                      setQuery("");
+                    }}
+                  >
+                    <span className="dot" style={{ color: n.color, background: n.color }} />
+                    <span>{n.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
           <section className="section">
             <h2>Semantic planes</h2>
             {(
@@ -612,10 +725,16 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
             </div>
           </section>
           <section>
-            <h2>View</h2>
+            <h2>View &amp; camera</h2>
             <div className="toolbar">
               <button className="btn" onClick={reset}>
-                Reset camera
+                Iso
+              </button>
+              <button className="btn" onClick={() => setCameraPreset("top")}>
+                Front XY
+              </button>
+              <button className="btn" onClick={() => setCameraPreset("side")}>
+                Side XZ
               </button>
               <button
                 className={"btn " + (animate ? "active" : "")}
@@ -707,6 +826,38 @@ void main(){float a=1.;if(point>.5){float d=length(gl_PointCoord-.5);if(d>.5)dis
               </dl>
               <div className="confidence">
                 <i style={{ width: `${selected.confidence * 100}%` }} />
+              </div>
+              <div className="section" />
+              <h2>Causal connections</h2>
+              <div className="conn-list">
+                {connections.incoming.map((e, idx) => {
+                  const src = nodeById.get(e.source);
+                  if (!src) return null;
+                  return (
+                    <button
+                      className="conn-chip"
+                      key={`in-${e.source}-${idx}`}
+                      onClick={() => setSelected(src)}
+                    >
+                      <small>← {e.kind.replaceAll("_", " ")}</small>
+                      <span>{src.label}</span>
+                    </button>
+                  );
+                })}
+                {connections.outgoing.map((e, idx) => {
+                  const dst = nodeById.get(e.target);
+                  if (!dst) return null;
+                  return (
+                    <button
+                      className="conn-chip"
+                      key={`out-${e.target}-${idx}`}
+                      onClick={() => setSelected(dst)}
+                    >
+                      <small>→ {e.kind.replaceAll("_", " ")}</small>
+                      <span>{dst.label}</span>
+                    </button>
+                  );
+                })}
               </div>
               <div className="section" />
               <h2>Primary references</h2>

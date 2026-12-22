@@ -140,3 +140,65 @@ export function buildViewProjectionMatrix(
   }
   return out;
 }
+
+export type MinimalEdge = {
+  source: string;
+  target: string;
+  kind?: string;
+  evidence?: string;
+  recurrent?: boolean;
+  label?: string;
+};
+
+export function getNodeConnections<E extends MinimalEdge>(
+  nodeId: string,
+  allEdges: readonly E[],
+): { incoming: E[]; outgoing: E[] } {
+  const incoming: E[] = [];
+  const outgoing: E[] = [];
+  for (const edge of allEdges) {
+    if (edge.target === nodeId) incoming.push(edge);
+    if (edge.source === nodeId) outgoing.push(edge);
+  }
+  return { incoming, outgoing };
+}
+
+export function findCausalPath<E extends MinimalEdge>(
+  sourceId: string,
+  targetId: string,
+  allEdges: readonly E[],
+): string[] | null {
+  if (!sourceId || !targetId) return null;
+  if (sourceId === targetId) return [sourceId];
+
+  const adj = new Map<string, string[]>();
+  for (const e of allEdges) {
+    const list = adj.get(e.source);
+    if (list) list.push(e.target);
+    else adj.set(e.source, [e.target]);
+  }
+
+  const visited = new Set<string>([sourceId]);
+  const parent = new Map<string, string>();
+  const queue: string[] = [sourceId];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const nxt of adj.get(cur) ?? []) {
+      if (visited.has(nxt)) continue;
+      visited.add(nxt);
+      parent.set(nxt, cur);
+      if (nxt === targetId) {
+        const path: string[] = [targetId];
+        let step: string | undefined = targetId;
+        while (step && step !== sourceId) {
+          step = parent.get(step);
+          if (step) path.push(step);
+        }
+        return path.reverse();
+      }
+      queue.push(nxt);
+    }
+  }
+  return null;
+}
